@@ -1,44 +1,41 @@
 //! Help ▸ About: the framework's hosted About dialog over the app's info and the baked credits.
 
 use craft::behavior::IconId;
-use craft::ui::patterns::form_dialogs::{AboutImage, AboutInfo, AboutLink, AboutTab, HostedAbout};
+use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, AboutTab, HostedAbout};
 
 use crate::PdfCraftApp;
-
-/// The ArtCraft mark, unmodified (AGENTS.md §1.2); the framework draws it through its SVG picture.
-const MARK: &[u8] = include_bytes!("../../../../docs/brand/artcraft-mark.svg");
-/// The ArtCraft wordmark for a light theme.
-const LOGO: &[u8] = include_bytes!("../../../../docs/brand/artcraft-logo.svg");
-/// The ArtCraft wordmark for a dark theme, which the light one would not read on.
-const LOGO_WHITE: &[u8] = include_bytes!("../../../../docs/brand/artcraft-logo-white.svg");
 
 /// The address of the About window's Copy button. The framework's link row reports an activated link's
 /// address and the app acts on it; this one is no web address, so it is never opened.
 const COPY_LINK: &str = "pdfcraft:copy-version-info";
 
-/// What the About tab shows: PdfCraft's name, blurb and version, the ArtCraft brand, and the community links
+/// What the About tab shows: PdfCraft's name, blurb and version, that it is a modified version, and the project links
 /// with the Copy version info action after them. `version` is the one the running app gives for itself, so
 /// the tab shows the version that Copy version info copies.
 fn info(version: Option<&str>) -> AboutInfo {
     let info = AboutInfo::new(
         "PdfCraft",
-        tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."),
+        format!("{} {}", unofficial(), tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0.")),
         pdfcraft_engine::build_info::version_reported(version),
     )
-    .mark(AboutImage::svg("ArtCraft", MARK))
-    .part_of(AboutImage::svg("ArtCraft", LOGO).dark(LOGO_WHITE))
     .built_with("Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)");
     let copy = AboutLink::new(tl!("Copy version info").to_string(), COPY_LINK).icon(IconId::new("copy"));
     info.links(
         pdfcraft_engine::links::LINKS
             .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let label = if i == 0 { tl!("Join our Discord") } else { tl!(l.label) };
-                AboutLink::new(label.to_string(), l.url).icon(IconId::new(l.icon))
-            })
+            .map(|l| AboutLink::new(tl!(l.label).to_string(), l.url).icon(IconId::new(l.icon)))
             .chain(std::iter::once(copy)),
     )
+}
+
+/// The statement that this is a modified version. The shared translations don't have it, so the
+/// Chinese one is here.
+fn unofficial() -> &'static str {
+    if crate::i18n::current().code() == "zh-hans" {
+        "适用于 Windows 7 的非官方修改版，基于 ArtCraft 团队的 PdfCraft。"
+    } else {
+        pdfcraft_engine::links::UNOFFICIAL
+    }
 }
 
 impl PdfCraftApp {
@@ -85,8 +82,10 @@ mod tests {
     use super::PdfCraftApp;
 
     #[test]
-    fn about_community_links_keep_their_icons_and_destinations() {
+    fn about_says_it_is_modified_and_keeps_the_links() {
         let info = super::info(None);
+        assert!(info.mark.is_none() && info.part_of.is_none(), "a modified version leaves the ArtCraft logos out");
+        assert!(super::unofficial().contains("ArtCraft"));
         assert_eq!(info.links.len(), pdfcraft_engine::links::LINKS.len() + 1);
         for (shown, expected) in info.links.iter().zip(pdfcraft_engine::links::LINKS) {
             assert_eq!(shown.url, expected.url);
