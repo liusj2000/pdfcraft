@@ -194,10 +194,10 @@ fn move_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
     if same_file(old, new) {
         return std::fs::rename(old, new);
     }
+    #[cfg(windows)]
+    check_removable(old)?;
     match std::fs::hard_link(old, new) {
-        Ok(()) => std::fs::remove_file(old).inspect_err(|_| {
-            let _ = std::fs::remove_file(new);
-        }),
+        Ok(()) => remove_old_name(old, new),
         Err(e) if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound) => Err(e),
         Err(_) => {
             if new.symlink_metadata().is_ok() {
@@ -206,6 +206,41 @@ fn move_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
             std::fs::rename(old, new)
         }
     }
+}
+
+/// Fail while another program has the file open without sharing deletion. Windows then refuses to
+/// remove any name of the file, so a link made first could not be taken away again.
+#[cfg(windows)]
+fn check_removable(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    std::fs::OpenOptions::new().access_mode(DELETE).open(path).map(drop)
+}
+
+/// Remove the name `old` of a file that is also named `new`, or `new` again when that fails.
+fn remove_old_name(old: &Path, new: &Path) -> std::io::Result<()> {
+    let Err(refused) = std::fs::remove_file(old) else { return Ok(()) };
+    // Windows 7 refuses to remove a name of a read-only file. The attribute belongs to the file,
+    // not to one of its names: clear it for the removal and set it again on the name that stays.
+    #[cfg(windows)]
+    if let Ok(meta) = new.symlink_metadata()
+        && meta.permissions().readonly()
+    {
+        let read_only = meta.permissions();
+        let mut writable = read_only.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        if std::fs::set_permissions(new, writable).is_ok() {
+            let removed = std::fs::remove_file(old);
+            if removed.is_err() {
+                let _ = std::fs::remove_file(new);
+            }
+            let _ = std::fs::set_permissions(if removed.is_ok() { new } else { old }, read_only);
+            return removed;
+        }
+    }
+    let _ = std::fs::remove_file(new);
+    Err(refused)
 }
 
 /// The move made below a folder, without following a link (Linux only; see
@@ -451,6 +486,46 @@ mod tests {
         // The same file under another letter case is renamed, not refused.
         move_no_replace(&new, &dir.join("NEW.pdf")).unwrap();
         assert_eq!(std::fs::read(dir.join("NEW.pdf")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_only_file_keeps_its_attribute_and_one_name() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-read-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.pdf"), dir.join("new.pdf"));
+        std::fs::write(&old, b"mine").unwrap();
+        let writable = std::fs::metadata(&old).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&old, read_only).unwrap();
+        move_no_replace(&old, &new).unwrap();
+        assert!(std::fs::metadata(&new).unwrap().permissions().readonly(), "still read-only");
+        assert_eq!(std::fs::read(&new).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one name is left");
+        std::fs::set_permissions(&new, writable).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that has the file open without sharing deletion blocks the rename, and the refused
+    /// rename leaves no second name behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_open_in_another_program_keeps_only_its_old_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.pdf"), dir.join("new.pdf"));
+        std::fs::write(&old, b"mine").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&old).unwrap();
+        move_no_replace(&old, &new).unwrap_err();
+        assert!(old.exists() && !new.exists(), "only the old name is there");
+        drop(held);
+        move_no_replace(&old, &new).unwrap();
+        assert!(!old.exists() && new.exists(), "it renames once the file is free");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
