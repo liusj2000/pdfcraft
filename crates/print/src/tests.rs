@@ -1852,6 +1852,20 @@ fn missing_print_dlls_are_named() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A compatibility layer (VxKex NEXT on Windows 7) supplies a print DLL that is not a file in
+/// System32, so a DLL the loader finds counts as there. `kernel32` stands in for it: no file has
+/// that name, and the loader completes it to kernel32.dll.
+#[cfg(windows)]
+#[test]
+fn a_print_dll_that_loads_without_a_file_is_available() {
+    use crate::spool::print_dll_available;
+    let system32 = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let loadable = system32.join("kernel32");
+    assert!(!loadable.is_file());
+    assert!(print_dll_available(&loadable));
+    assert!(!print_dll_available(&system32.join("pdfcraft-no-such-library.dll")));
+}
+
 /// #2630: on a Windows without the print DLLs, the public entry points answer before any call
 /// into the delay-loaded DLLs: no printers, and printing refused naming the DLL. The job names a
 /// printer that doesn't exist and the bytes aren't a PDF, so a missing guard fails here with

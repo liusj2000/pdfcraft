@@ -21,7 +21,15 @@ pub(crate) const PRINT_DLLS: [&str; 2] = ["windows.data.pdf.dll", "prntvpt.dll"]
 /// The first print DLL missing from `system32`, if any.
 #[cfg(windows)]
 pub(crate) fn missing_print_dll_in(system32: &std::path::Path) -> Option<&'static str> {
-    PRINT_DLLS.into_iter().find(|dll| !system32.join(dll).is_file())
+    PRINT_DLLS.into_iter().find(|dll| !print_dll_available(&system32.join(dll)))
+}
+
+/// Whether the DLL at `path` can be used. It may load without being a file: on Windows 7, VxKex NEXT
+/// gives a program that asks for System32's windows.data.pdf.dll its own. By full path, as a bare
+/// name would let the search load one planted in the current directory.
+#[cfg(windows)]
+pub(crate) fn print_dll_available(path: &std::path::Path) -> bool {
+    path.is_file() || path.to_str().is_some_and(|p| winsafe::HINSTANCE::LoadLibrary(p).is_ok())
 }
 
 #[cfg(all(windows, test))]
