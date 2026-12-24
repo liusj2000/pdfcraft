@@ -1,0 +1,36 @@
+[package]
+name = "craft-pages"
+description = "Pages for the Craft document apps: page geometry, page setup, page ranges and numbering; with `ui`, the page view, thumbnails, page setup dialog, rulers' margin handles, header and footer zones and document tables."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+repository = "https://github.com/storytold/craft-libs"
+autotests = false
+
+[lib]
+# The lib's test target is the crate's one test executable: its trials and, with `screen-testing`, the
+# screen tests in tests/it.
+harness = false
+
+[features]
+suite = ["screen-testing", "craft-ui/suite"]
+default = []
+# The page widgets (`craft_pages::ui`), on craft-ui.
+ui = ["dep:craft-behavior", "dep:craft-keymap", "dep:craft-ui", "dep:craft-theme", "dep:egui", "dep:serde_json", "craft-text/ui"]
+# The stories and the integration tests (`tests/it`).
+screen-testing = ["ui", "craft-ui/testing"]
+
+[dependencies]
+# `numbering` formats page numbers with craft-text's list number styles.
+craft-text = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee", default-features = false }
+kurbo = "0.13"
+serde = { version = "1", features = ["derive"] }
+# `ui::range` keeps a page-range row's value as a dialog's JSON field.
+serde_json = { version = "1", optional = true }
+craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee", optional = true }
+# The arrows the page view reads come with the modifiers held.
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee", optional = true }
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee", optional = true }
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee", optional = true }
+egui = { version = "0.37", default-features = false, optional = true }

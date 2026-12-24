@@ -226,3 +226,7 @@ vello_common = { path = "vendor/vello_common" }
 vello_cpu = { path = "vendor/vello_cpu" }
 
 # END port-kit framework patch
+
+# The Pages panel's thumbnails fill the panel's height (see vendor/README.md).
+[patch."https://github.com/storytold/craft-libs"]
+craft-pages = { path = "vendor/craft-pages" }

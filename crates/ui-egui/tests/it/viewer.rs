@@ -2327,6 +2327,14 @@ fn a_short_page_gone_to_from_the_pages_panel_stays_current() {
     }
 }
 
+/// The list ended on the last thumbnail that fit whole, so a tall one left up to half of the panel empty.
+#[test]
+fn the_pages_panel_list_is_as_tall_as_the_panel_whatever_the_pages_shape() {
+    let bottom = |size| pages_panel_harness(&[size; 12]).state().views[0].pages_panel.expect("the Pages panel is shown").bottom();
+    let (tall, wide) = (bottom((600, 850)), bottom((850, 300)));
+    assert!((tall - wide).abs() < 1.0, "the list ends at {tall} with tall pages and at {wide} with wide ones");
+}
+
 #[test]
 fn pages_panel_thumbnails_have_a_context_menu() {
     // Landscape thumbnails leave the third page in view at comfortable density.

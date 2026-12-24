@@ -16,6 +16,14 @@ Review upstream changes before replacing the snapshot and run the lifecycle and 
 | [LICENSE-MIT](edit-session/LICENSE-MIT) | `665a942f9317a358930b470ad522a22a58ff6c346db0395463ec84dd3e19d775` |
 | [LICENSE-APACHE](edit-session/LICENSE-APACHE) | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 
+## craft-pages
+
+`crates/pages` of [craft-libs](https://github.com/storytold/craft-libs) at the commit the root manifest pins, with one
+change in `src/ui/thumbnails.rs`: the side strip is sized with `Sizing::FillHeight`, not `Sizing::Content`, so the Pages
+panel's list fills the panel instead of ending on the last whole thumbnail. The manifest writes out the workspace's
+values and takes the sibling crates from the same commit; its dev-dependencies are left out. When the craft-libs `rev`
+moves, copy the crate again and repeat the change, or drop this copy once craft-libs has it.
+
 ## Window-stack provenance after the egui 0.37 migration
 
 The checked-in, resolved Cargo graph pins `winit` to storytold/winit
