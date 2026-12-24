@@ -137,8 +137,17 @@ fn harness_with_files(pages: usize, files: Arc<ScriptedFiles>) -> (Harness<'stat
 /// `app` with a `pages`-page document open, in a window `width` wide at `scale`, and the control
 /// channel attached.
 fn harness_on(app: PdfCraftApp, pages: usize, width: f32, scale: f32) -> (Harness<'static, PdfCraftApp>, ControlClient) {
+    harness_built(Harness::builder().with_size(egui::vec2(width, 900.0)).with_pixels_per_point(scale), app, pages)
+}
+
+/// `harness_on` for the window `builder` describes.
+fn harness_built(
+    builder: egui_kittest::HarnessBuilder<PdfCraftApp>,
+    app: PdfCraftApp,
+    pages: usize,
+) -> (Harness<'static, PdfCraftApp>, ControlClient) {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut h = Harness::builder().with_size(egui::vec2(width, 900.0)).with_pixels_per_point(scale).build_eframe(move |cc| {
+    let mut h = builder.build_eframe(move |cc| {
         crate::support::install_runtime(&cc.egui_ctx);
         // What `automation::server::serve` does for the running app: keep the presented frame's access tree for
         // `ui.inspect`, `ui.click {label}` and `ui.focus`.
@@ -178,6 +187,40 @@ pub(crate) fn ok(h: &mut Harness<'static, PdfCraftApp>, c: &ControlClient, metho
     call(h, c, method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
 }
 
+/// Draws every frame as a blank picture, so a screenshot needs no GPU.
+struct BlankRenderer;
+
+impl egui_kittest::TestRenderer for BlankRenderer {
+    fn handle_delta(&mut self, _delta: &mut egui::TexturesDelta) {}
+
+    fn render(&mut self, ctx: &egui::Context, _output: &egui::FullOutput) -> Result<image::RgbaImage, String> {
+        let size = ctx.viewport_rect().size() * ctx.pixels_per_point();
+        Ok(image::RgbaImage::new(size.x.round() as u32, size.y.round() as u32))
+    }
+}
+
+/// A window at rest runs no pass by itself, so a pending screenshot has to ask for every pass it waits for.
+#[test]
+fn a_screenshot_of_a_window_at_rest_is_answered() {
+    use std::time::{Duration, Instant};
+    let builder = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).renderer(BlankRenderer);
+    let (mut h, c) = harness_built(builder, new_app(), 5);
+    let asks_again = |h: &Harness<'static, PdfCraftApp>| h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::ZERO;
+    assert!(crate::support::step_until(&mut h, |h| !asks_again(h)), "the window comes to rest");
+
+    let rx = send(&c, "ui.screenshot", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let response = loop {
+        h.step();
+        if let Ok(response) = rx.try_recv() {
+            break response;
+        }
+        assert!(asks_again(&h), "the window went to rest before the screenshot was taken");
+        assert!(Instant::now() < deadline, "the screenshot was not answered");
+    };
+    let shot = reply(&response).expect("the screenshot");
+    assert!(shot["base64"].as_str().is_some_and(|png| !png.is_empty()), "the reply holds the picture");
+}
 /// A pointer click at the centre of a widget `ui.inspect` returned, as a user clicks it. The mode
 /// tabs and combo boxes react to a pointer press, not to the accessibility click that `ui.click`
 /// sends for a `label` or `id`.

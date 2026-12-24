@@ -100,6 +100,10 @@ impl PdfCraftApp {
             let settle = settle_ms(ctx.global_style().animation_time);
             channel.settle(req, reply, document, settle);
         }
+        // A screenshot settles over several passes, and a window at rest runs none by itself.
+        if channel.captures.any_pending() {
+            ctx.request_repaint();
+        }
         self.control = Some(channel);
     }
 
