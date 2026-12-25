@@ -139,12 +139,36 @@ fn locate(configured: Option<std::ffi::OsString>, search: impl FnOnce() -> Optio
     }
 }
 
-/// The first `tesseract` on the PATH that is an existing executable file. Entries that are not
-/// absolute are refused: a relative PATH entry resolves against the caller's working
+/// The folder beside the running program that may hold a Tesseract shipped with it (its
+/// `tessdata` inside), as `models` holds the built-in engine's files.
+pub const BUNDLED_FOLDER: &str = "tesseract";
+
+/// The `tesseract` shipped in [`BUNDLED_FOLDER`], else the first one on the PATH, that is an
+/// existing executable file. PATH entries that are not absolute are refused: a relative PATH entry resolves against the caller's working
 /// directory, which is neither stable nor a safe place to find a program. Also named by
 /// `ocr_status` (the engine reports where it would look, without probing).
 pub fn path_search() -> Option<PathBuf> {
-    path_search_in(std::env::split_paths(&std::env::var_os("PATH")?))
+    let exe = std::env::current_exe().ok();
+    path_search_in(search_folders(exe.as_deref(), &std::env::var_os("PATH").unwrap_or_default()).into_iter())
+}
+
+/// Whether the Tesseract shipped with this program ([`BUNDLED_FOLDER`]) is the one that would run and
+/// has the language data `pack` (`eng`, `chi_sim`, …). Looks at files only and starts no process.
+#[must_use]
+pub fn bundled_has(pack: &str) -> bool {
+    let exe = std::env::current_exe().ok();
+    std::env::var_os("PDFCRAFT_TESSERACT").is_none() && exe.as_deref().and_then(Path::parent).is_some_and(|dir| folder_has(&dir.join(BUNDLED_FOLDER), pack))
+}
+
+/// Whether the Tesseract folder `folder` holds the program and the language data `pack`.
+fn folder_has(folder: &Path, pack: &str) -> bool {
+    program_file_names().iter().any(|name| program_is_executable(&folder.join(name))) && folder.join("tessdata").join(format!("{pack}.traineddata")).is_file()
+}
+
+/// The folders [`path_search`] looks in, in order, for the running program `exe` and a PATH.
+fn search_folders(exe: Option<&Path>, path: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let bundled = exe.and_then(Path::parent).map(|dir| dir.join(BUNDLED_FOLDER));
+    bundled.into_iter().chain(std::env::split_paths(path)).collect()
 }
 
 /// [`path_search`] over an explicit directory list (so tests can pass one).
@@ -438,9 +462,126 @@ fn orient(lines: &mut [Line], blocks: &[u32]) {
             let wide_long = word.rect[2] - word.rect[0] > word.rect[3] - word.rect[1] && word.text.chars().count() > SHORT_WORD;
             word.direction = if wide_long { WordDirection::Across } else { direction };
         }
+        separate_boxes(line);
     }
 }
 
+/// How far, as a share of a word's height, two neighbouring boxes may overlap before
+/// [`separate_boxes`] takes the overlap for an error: the edges of tight boxes often touch.
+const BOX_TOLERANCE: f32 = 0.1;
+
+/// Give the words of a left-to-right line of Chinese, Japanese or Korean boxes that read back as
+/// one line, in order.
+///
+/// Tesseract splits such a line into dictionary words after reading it, and the boxes it reports
+/// for them are estimates: neighbours can overlap by most of a character, or lie one inside the
+/// other (代码 385–603, 的 482–528, 写法 527–603). The text is in reading order all the same.
+/// Text placed over the page by those boxes is later read back by position, so 代码的 came back
+/// as 代的码. Each run of words whose boxes overlap or are out of order shares the run's whole
+/// width instead, in reading order and in proportion to the words' lengths.
+///
+/// Their heights are no better: a character's box may be a fifth as tall as its neighbours', and
+/// the rest of the line was then read as another one. So the words share the line's height
+/// ([`level_boxes`]). Last, the small gaps between such characters are closed: the script has no
+/// spaces, and a gap would read as one. Lines without such characters, turned or stacked lines and
+/// right-to-left lines keep Tesseract's boxes.
+fn separate_boxes(line: &mut Line) {
+    let words = &mut line.words;
+    if words.len() < 2
+        || words.iter().any(|w| w.direction != WordDirection::Across)
+        || !words.iter().any(|w| w.text.chars().any(stacks_upright))
+    {
+        return;
+    }
+    if let [first, .., last] = words.as_slice() {
+        // A column of upright characters advances down the page: its words share their place across it.
+        let advance = |a: f32, b: f32, c: f32, d: f32| ((c + d) - (a + b)) / 2.0;
+        let dx = advance(first.rect[0], first.rect[2], last.rect[0], last.rect[2]);
+        let dy = advance(first.rect[1], first.rect[3], last.rect[1], last.rect[3]);
+        if dy.abs() > dx.abs() || words.iter().any(|w| reads_right_to_left(&w.text)) {
+            return;
+        }
+    }
+    level_boxes(words);
+    // Runs of words: how many, and the left and right edges of their boxes together.
+    let mut runs: Vec<(usize, f32, f32)> = Vec::new();
+    for w in words.iter() {
+        let tolerance = (w.rect[3] - w.rect[1]) * BOX_TOLERANCE;
+        let mut run = (1, w.rect[0], w.rect[2]);
+        while let Some(&(count, left, right)) = runs.last() {
+            // A box that merely touches the run before it starts its own; one that also ends no
+            // further right lies inside that run.
+            if run.1 >= right - tolerance && run.2 > right {
+                break;
+            }
+            run = (run.0 + count, run.1.min(left), run.2.max(right));
+            runs.pop();
+        }
+        runs.push(run);
+    }
+    let mut rest = words.as_mut_slice();
+    for (count, left, right) in runs {
+        let (run, after) = rest.split_at_mut(count.min(rest.len()));
+        rest = after;
+        if run.len() < 2 {
+            continue;
+        }
+        let total: f32 = run.iter().map(|w| text_width(&w.text)).sum();
+        let mut before = 0.0;
+        for w in run {
+            w.rect[0] = left + (right - left) * before / total;
+            before += text_width(&w.text);
+            w.rect[2] = left + (right - left) * before / total;
+        }
+    }
+    for i in 1..words.len() {
+        let (before, after) = words.split_at_mut(i);
+        let (Some(a), Some(b)) = (before.last_mut(), after.first_mut()) else { continue };
+        let gap = b.rect[0] - a.rect[2];
+        if gap > 0.0 && gap < a.rect[3] - a.rect[1] && unspaced(&a.text, &b.text) {
+            let middle = a.rect[2] + gap / 2.0;
+            a.rect[2] = middle;
+            b.rect[0] = middle;
+        }
+    }
+}
+
+/// Give the words of a line its median height, each standing on the median bottom of the words
+/// around it, so that a line scanned at a slant keeps its slant. Words less than half as tall as the
+/// line (punctuation, a misjudged box) don't vote on the bottom.
+fn level_boxes(words: &mut [Word]) {
+    /// How many words on each side of one have a say in where it stands.
+    const AROUND: usize = 4;
+    let median = |mut values: Vec<f32>| {
+        values.sort_by(f32::total_cmp);
+        values.get(values.len() / 2).copied()
+    };
+    let height = |w: &Word| w.rect[3] - w.rect[1];
+    let Some(tall) = median(words.iter().map(height).collect()) else { return };
+    let standing: Vec<(usize, f32)> = words.iter().enumerate().filter(|(_, w)| height(w) >= tall / 2.0).map(|(i, w)| (i, w.rect[3])).collect();
+    for (i, w) in words.iter_mut().enumerate() {
+        let near = standing.partition_point(|(at, _)| *at < i);
+        let around = standing.iter().take(near + AROUND + 1).skip(near.saturating_sub(AROUND));
+        if let Some(bottom) = median(around.map(|(_, bottom)| *bottom).collect()) {
+            w.rect[1] = bottom - tall;
+            w.rect[3] = bottom;
+        }
+    }
+}
+
+/// Whether nothing separates `after` from `before` in the script: characters that stack upright
+/// ([`stacks_upright`]), or one of them and a mark they share with other scripts (“ ” … —).
+fn unspaced(before: &str, after: &str) -> bool {
+    let (Some(a), Some(b)) = (before.chars().next_back(), after.chars().next()) else { return false };
+    let mark = |c: char| matches!(c, '\u{2010}'..='\u{2027}' | '\u{b7}');
+    (stacks_upright(a) && (stacks_upright(b) || mark(b))) || (mark(a) && stacks_upright(b))
+}
+
+/// About how wide `text` is, in ems: a character that stacks upright ([`stacks_upright`]) fills
+/// one, any other about half. Never zero.
+fn text_width(text: &str) -> f32 {
+    text.chars().map(|c| if stacks_upright(c) { 1.0 } else { 0.5 }).sum::<f32>().max(0.5)
+}
 /// Parse `tesseract --list-langs` output: the header line ("List of available languages…"),
 /// then one code per line. Lines with spaces are not codes (a header, a warning) and are left
 /// out.
@@ -505,8 +646,9 @@ impl TesseractCli {
     }
 
     /// The program this machine offers, if it answers `--list-langs`: the user-configured
-    /// location ([`configured_path`] / `$PDFCRAFT_TESSERACT`) when valid, else the first
-    /// absolute PATH entry that holds an executable `tesseract`.
+    /// location ([`configured_path`] / `$PDFCRAFT_TESSERACT`) when valid, else the one shipped
+    /// with this program ([`BUNDLED_FOLDER`]), else the first absolute PATH entry that holds an
+    /// executable `tesseract`.
     ///
     /// # The PATH-lookup risk
     ///
@@ -1042,6 +1184,69 @@ mod tests {
         assert_eq!(lines[2].words[0].direction, WordDirection::Across, "{lines:?}");
     }
 
+    /// A one-line TSV of `(text, left, right)` words, 40 px tall.
+    fn one_line(words: &[(&str, u32, u32)]) -> String {
+        words.iter().enumerate().map(|(i, (t, l, r))| format!("5\t1\t1\t1\t1\t{}\t{l}\t100\t{}\t40\t90\t{t}\n", i + 1, r - l)).collect()
+    }
+
+    fn edges(tsv: &str) -> Vec<(f32, f32)> {
+        parse_tsv(tsv).iter().flat_map(|l| l.words.iter().map(|w| (w.rect[0], w.rect[2]))).collect()
+    }
+
+    /// The boxes Tesseract 5.5.6 gave for a scanned line of Chinese: 的 lies inside 代码.
+    #[test]
+    fn tsv_gives_overlapping_chinese_words_boxes_in_reading_order() {
+        let got = edges(&one_line(&[("代码", 385, 603), ("的", 482, 528), ("写法", 527, 603), ("和", 612, 650)]));
+        assert_eq!(got.len(), 4);
+        assert!((got[0].0 - 385.0).abs() < 0.01 && (got[2].1 - 607.5).abs() < 0.01, "the run keeps its extent, and half the gap after it: {got:?}");
+        for pair in got.windows(2) {
+            assert!(pair[0].0 < pair[0].1 && pair[0].1 <= pair[1].0 + 0.01, "in order, no overlap: {got:?}");
+        }
+        // Two characters take twice the width of one.
+        assert!(((got[0].1 - got[0].0) - 2.0 * (got[1].1 - got[1].0)).abs() < 0.01, "{got:?}");
+        assert_eq!(got[3], (607.5, 650.0), "a word on its own keeps its place; the gap before it is shared");
+    }
+
+    #[test]
+    fn tsv_puts_chinese_words_listed_out_of_place_back_in_reading_order() {
+        let got = edges(&one_line(&[("排版", 100, 180), ("系统", 260, 340), ("的", 200, 240)]));
+        assert_eq!(got[0], (100.0, 190.0));
+        assert!((got[1].0 - 190.0).abs() < 0.01 && got[1].1 <= got[2].0 + 0.01 && (got[2].1 - 340.0).abs() < 0.01, "{got:?}");
+    }
+
+    /// Boxes Tesseract 5.5.6 gave on a scanned line: 本 is 12 pixels tall among characters of 38. All
+    /// stand on one line, which keeps a slant, and no gap is left within the Chinese text.
+    #[test]
+    fn tsv_levels_the_boxes_of_a_chinese_line() {
+        let row = |i: usize, t: &str, l: u32, r: u32, top: u32, b: u32| format!("5\t1\t1\t1\t1\t{i}\t{l}\t{top}\t{}\t{}\t90\t{t}\n", r - l, b - top);
+        let tsv = [row(1, "TeX", 1068, 1156, 2427, 2465), row(2, "当前", 1225, 1320, 2415, 2481), row(3, "版", 1337, 1362, 2424, 2462)].concat()
+            + &[row(4, "本", 1385, 1390, 2451, 2463), row(5, "，", 1416, 1421, 2454, 2462), row(6, "意思", 1427, 1494, 2425, 2461)].concat();
+        let words = parse_tsv(&tsv).remove(0).words;
+        for w in &words {
+            assert!((w.rect[3] - 2463.0).abs() <= 2.0 && (w.rect[3] - w.rect[1] - 38.0).abs() < 0.01, "{}: {:?}", w.text, w.rect);
+        }
+        assert!(words[1].rect[0] - words[0].rect[2] > 60.0, "the space after Latin text stays");
+        for pair in words[1..].windows(2) {
+            assert!((pair[1].rect[0] - pair[0].rect[2]).abs() < 0.01, "no gap: {:?} {:?}", pair[0], pair[1]);
+        }
+
+        let slanted: String = (0..40).map(|i| row(i + 1, "字", 100 + 50 * i as u32, 140 + 50 * i as u32, 100 + i as u32, 140 + i as u32)).collect();
+        for (i, w) in parse_tsv(&slanted).remove(0).words.iter().enumerate() {
+            assert!((w.rect[3] - (140.0 + i as f32)).abs() <= 2.0, "{i}: {:?}", w.rect);
+        }
+    }
+
+    /// Touching boxes, Latin lines and upright columns keep the boxes Tesseract gave.
+    #[test]
+    fn tsv_leaves_other_boxes_alone() {
+        for line in [&[("排版", 100, 183), ("系统", 180, 260)][..], &[("one", 100, 200), ("two", 150, 260)][..]] {
+            let want: Vec<_> = line.iter().map(|(_, l, r)| (*l as f32, *r as f32)).collect();
+            assert_eq!(edges(&one_line(line)), want);
+        }
+        let column = "5\t1\t1\t1\t1\t1\t100\t100\t40\t40\t90\t縦\n5\t1\t1\t1\t1\t2\t102\t150\t40\t40\t90\t書\n5\t1\t1\t1\t1\t3\t101\t200\t40\t40\t90\tき\n";
+        assert_eq!(edges(column), [(100.0, 140.0), (102.0, 142.0), (101.0, 141.0)]);
+    }
+
     /// Conf −1 rows and level ≠ 5 rows are structure, not words; blank text is dropped.
     #[test]
     fn tsv_treats_header_rows_and_blank_text_as_not_words() {
@@ -1495,6 +1700,29 @@ $n = [PdfCraftOcrProbe.Console]::GetConsoleProcessList($ids, 256)
         let none = path_search_in([PathBuf::from("relative/dir")].into_iter());
         assert_eq!(none, None, "only relative entries: nothing is found");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Tesseract shipped beside the program is looked for before one on the PATH.
+    #[test]
+    fn the_bundled_folder_is_searched_first() {
+        let exe = std::env::current_exe().unwrap();
+        let other = std::env::temp_dir();
+        let path = std::env::join_paths([&other]).unwrap();
+        assert_eq!(search_folders(Some(&exe), &path), [exe.parent().unwrap().join("tesseract"), other.clone()]);
+        assert_eq!(search_folders(None, &path), [other]);
+    }
+
+    #[test]
+    fn a_folder_has_a_pack_only_with_the_program_and_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join(program_file_names()[0]);
+        std::fs::create_dir(dir.path().join("tessdata")).unwrap();
+        std::fs::write(dir.path().join("tessdata/chi_sim.traineddata"), b"").unwrap();
+        assert!(!folder_has(dir.path(), "chi_sim"), "data without the program");
+        std::fs::write(&program, b"").unwrap();
+        #[cfg(unix)]
+        make_executable(&program);
+        assert!(folder_has(dir.path(), "chi_sim") && !folder_has(dir.path(), "eng"));
     }
 
     /// "HELLO" as blocky 5×7 glyphs, 8 pixels per dot with wide tracking, at roughly 300 dpi

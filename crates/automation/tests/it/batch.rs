@@ -96,6 +96,9 @@ fn invalid_batch_arguments_and_outside_paths_write_nothing() {
         json!({"quality":"80"}),
         json!({"ppi":2000}),
         json!({"steps":["ocr"],"language":"not-a-language"}),
+        json!({"steps":["ocr"],"language":"zh+en"}),
+        json!({"steps":["ocr"],"engine":"no such engine"}),
+        json!({"engine":"tesseract"}),
         json!({"steps":["ocr"],"dpi":1}),
     ] {
         let mut args = json!({"paths":["input"],"steps":["optimize"],"out_dir":"out"});
@@ -103,6 +106,16 @@ fn invalid_batch_arguments_and_outside_paths_write_nothing() {
         assert!(auto.call("doc_batch", &args).is_err(), "{args}");
         assert!(!dir.path().join("out").exists(), "invalid arguments must be refused before writing");
     }
+}
+
+/// The engine can be named, so that a batch reads languages the built-in one does not.
+#[test]
+fn a_batch_takes_an_ocr_engine_and_its_languages() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.pdf"), pdf()).unwrap();
+    let mut auto = Automation::new().with_root(dir.path()).unwrap();
+    let args = json!({"paths":["page.pdf"],"steps":["ocr"],"out_dir":"out","engine":"tesseract","language":"zh+en","dry_run":true});
+    auto.call("doc_batch", &args).unwrap();
 }
 
 #[test]

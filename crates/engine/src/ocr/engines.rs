@@ -189,6 +189,101 @@ pub fn offered_languages(engine: EngineChoice, addon: Option<&[String]>) -> Vec<
     }
 }
 
+/// The set a Chinese pack is offered as when the English one is installed too: Chinese text holds
+/// English words and numbers, and reading them with both packs is how Tesseract gets both right.
+const CHINESE_AND_ENGLISH: (&str, &str) = ("zh+en", "Chinese (Simplified) and English");
+
+/// Whether the built-in engine reads every code of `language`. A language it does not read is
+/// read by Tesseract alone: the built-in engine would answer with Latin letters, not refuse.
+#[must_use]
+pub fn built_in_reads(language: &str) -> bool {
+    pdfcraft_ocr::languages::parse_set(language).is_ok_and(|codes| codes.iter().all(|c| LANGUAGES.iter().any(|(l, _)| l == c)))
+}
+
+/// Whether `language` is one this build could offer: every code of it is read by the built-in
+/// engine or is allow-listed for Tesseract. The packs are not looked at, so a remembered choice
+/// can be judged before the program has answered.
+#[must_use]
+pub fn is_known_language(language: &str) -> bool {
+    language_label(language).is_some()
+}
+
+/// The English name of a language or set (a key of the interface's catalogs where one exists);
+/// `None` for one that is malformed or that no engine reads.
+#[must_use]
+pub fn language_label(language: &str) -> Option<String> {
+    let codes = pdfcraft_ocr::languages::parse_set(language).ok()?;
+    if codes.join("+") == CHINESE_AND_ENGLISH.0 && tesseract_name("zh").is_some() {
+        return Some(CHINESE_AND_ENGLISH.1.into());
+    }
+    let named = |code: &String| LANGUAGES.iter().find(|(c, _)| c == code).map(|(_, n)| *n).or_else(|| tesseract_name(code));
+    Some(codes.iter().map(named).collect::<Option<Vec<_>>>()?.join(" + "))
+}
+
+/// The name of an allow-listed Tesseract code (none in the web build, which has no Tesseract).
+#[cfg(not(target_arch = "wasm32"))]
+fn tesseract_name(code: &str) -> Option<&'static str> {
+    pdfcraft_ocr::tesseract::LANGUAGE_NAMES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn tesseract_name(_: &str) -> Option<&'static str> {
+    None
+}
+
+/// The document language to start with in an interface of `interface_language` (`zh-hans`, `en`, …):
+/// Chinese with English for a Simplified Chinese one when the program was shipped with what reads it,
+/// else English. Looks for the files once.
+#[must_use]
+pub fn default_language(interface_language: &str) -> &'static str {
+    default_language_with(interface_language, ships_chinese)
+}
+
+fn default_language_with(interface_language: &str, ships_chinese: impl FnOnce() -> bool) -> &'static str {
+    if interface_language == "zh-hans" && ships_chinese() { CHINESE_AND_ENGLISH.0 } else { "en" }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ships_chinese() -> bool {
+    static SHIPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHIPS.get_or_init(|| ["chi_sim", "eng"].into_iter().all(pdfcraft_ocr::tesseract::bundled_has))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn ships_chinese() -> bool {
+    false
+}
+
+/// The languages the interface offers, as `(code, English name)`: the built-in engine's, then
+/// those of the installed Tesseract's packs, then `current` when neither lists it (a remembered
+/// choice keeps its place while the program is still being asked, or after it is gone). Never
+/// waits: before the first probe of Tesseract lands its languages are missing, and
+/// [`engine_probe_running`](super::engine_probe_running) tells when to look again.
+#[must_use]
+pub fn language_choices_now(current: &str) -> Vec<(String, String)> {
+    language_choices(&super::tesseract_packs_now(), current)
+}
+
+/// [`language_choices_now`] over the packs (`chi_sim`, `eng`, …) Tesseract reports.
+fn language_choices(packs: &[String], current: &str) -> Vec<(String, String)> {
+    let mut codes = built_in_languages();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let has = |pack: &str| packs.iter().any(|p| p == pack);
+        for (code, pack) in pdfcraft_ocr::tesseract::LANGUAGE_CODES {
+            if !has(pack) || codes.iter().any(|c| c == code) {
+                continue;
+            }
+            codes.push(if *code == "zh" && has("eng") { CHINESE_AND_ENGLISH.0 } else { *code }.to_string());
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = packs;
+    if !codes.iter().any(|c| c == current) {
+        codes.push(current.to_string());
+    }
+    codes.into_iter().filter_map(|c| language_label(&c).map(|name| (c, name))).collect()
+}
 /// The codes of `language` that `engine` (reading `addon`'s languages, if one is named) does not
 /// read. A malformed set is an error.
 ///
@@ -522,5 +617,35 @@ mod addon_tests {
         addon(r.path(), "bad", &manifest, &[pdfcraft_ocr::DETECTION_MODEL, pdfcraft_ocr::RECOGNITION_MODEL]);
         let err = load_addon(&model(r.path(), "bad")).err().unwrap();
         assert!(err.contains("failed its check") && err.contains(abc), "{err}");
+    }
+
+    #[test]
+    fn a_chinese_interface_starts_with_chinese_when_it_can_be_read() {
+        assert_eq!(default_language_with("zh-hans", || true), "zh+en");
+        assert_eq!(default_language_with("zh-hans", || false), "en");
+        assert_eq!(default_language_with("en", || true), "en");
+        assert_eq!(default_language_with("zh-hant", || true), "en", "the data shipped is for Simplified Chinese");
+    }
+
+    #[test]
+    fn the_offered_languages_follow_the_installed_packs() {
+        let codes = |packs: &[&str], current: &str| -> Vec<String> {
+            let packs: Vec<String> = packs.iter().map(|p| (*p).to_string()).collect();
+            language_choices(&packs, current).into_iter().map(|(c, _)| c).collect()
+        };
+        assert_eq!(codes(&[], "en"), ["en"], "without Tesseract, what the built-in engine reads");
+        assert_eq!(codes(&["eng", "osd"], "en"), ["en"], "English once, and no script pack");
+        assert_eq!(codes(&["osd", "nonsense"], "bad code"), ["en"], "only names this build knows");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(codes(&["chi_sim", "eng", "jpn"], "en"), ["en", "zh+en", "ja"]);
+            assert_eq!(codes(&["chi_sim"], "en"), ["en", "zh"], "without the English pack, Chinese alone");
+            assert_eq!(codes(&[], "zh+en"), ["en", "zh+en"], "the remembered choice stays while Tesseract is being asked");
+            assert_eq!(language_label("zh+en").as_deref(), Some("Chinese (Simplified) and English"));
+            assert_eq!(language_label("en+fr").as_deref(), Some("English + French"));
+        }
+        assert_eq!(language_label("xx"), None);
+        assert!(!is_known_language("en+../x") && is_known_language("en"));
+        assert!(built_in_reads("en") && !built_in_reads("zh+en") && !built_in_reads("de") && !built_in_reads(""));
     }
 }

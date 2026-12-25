@@ -16,6 +16,7 @@ const OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--quality", takes_value: true },
     OptionSpec { name: "--dpi", takes_value: true },
     OptionSpec { name: "--language", takes_value: true },
+    OptionSpec { name: "--engine", takes_value: true },
     OptionSpec { name: "--ocr-all-pages", takes_value: false },
     OptionSpec { name: "--log", takes_value: true },
     OptionSpec { name: "--dry-run", takes_value: false },
@@ -52,6 +53,9 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
     }
     if let Some(lang) = flag(args, "--language") {
         params["language"] = json!(lang);
+    }
+    if let Some(engine) = flag(args, "--engine") {
+        params["engine"] = json!(engine);
     }
     if seen.contains("--ocr-all-pages") {
         params["skip_text_pages"] = json!(false);

@@ -149,18 +149,20 @@ fn centre(app: &mut PdfCraftApp, ui: &mut Ui, n: &mut Intents) {
 
 /// The language dropdown's text: its name and its code ("English (en)").
 fn language_name(code: &str, name: &str) -> String {
-    format!("{name} ({code})")
+    format!("{} ({code})", crate::i18n::t(name))
 }
 
-/// The Engine dropdown's entries. An engine that cannot run is disabled and says why; the others
+/// The Engine dropdown's entries for `language`. An engine that cannot run is disabled and says why; the others
 /// say what they do. Automatic's description names the Strategy that combines the two.
-fn engine_entries() -> Vec<Entry<EngineChoice>> {
+fn engine_entries(language: &str) -> Vec<Entry<EngineChoice>> {
+    let offered = ocr_ui::engines_for(language);
     [
         (EngineChoice::Auto, engine_label(EngineChoice::Auto), tl!("Both engines, combined as the Strategy says")),
         (EngineChoice::Ocrs, engine_label(EngineChoice::Ocrs), tl!("The built-in engine (pure Rust)")),
         (EngineChoice::Tesseract, engine_label(EngineChoice::Tesseract), tl!("The tesseract program, run as an external process")),
     ]
     .into_iter()
+    .filter(|(choice, ..)| offered.contains(choice))
     .map(|(choice, label, what)| {
         let entry = Entry::new(choice, label);
         match pdfcraft_engine::ocr::engine_unavailable_reason(choice) {
@@ -200,9 +202,15 @@ fn options_bar(app: &mut PdfCraftApp, ui: &mut Ui, n: &mut Intents) {
     let (running, rereading, can_reject) = (v.phase == Phase::Running, v.reread.is_some(), v.can_reject());
     let page_done = review && v.review.verified_pages.contains(&v.current);
 
-    let languages: Vec<Entry<String>> =
-        pdfcraft_engine::ocr::LANGUAGES.iter().map(|(code, name)| Entry::new((*code).to_string(), language_name(code, name))).collect();
-    let engines = engine_entries();
+    d.engine = ocr_ui::engine_for(&d.language, d.engine);
+    let languages: Vec<Entry<String>> = pdfcraft_engine::ocr::engines::language_choices_now(&d.language)
+        .into_iter()
+        .map(|(code, name)| {
+            let shown = language_name(&code, &name);
+            Entry::new(code, shown)
+        })
+        .collect();
+    let engines = engine_entries(&d.language);
     let strategies = [
         (MergeStrategy::PrimaryOnly, tl!("Use the chosen engine's reading alone")),
         (MergeStrategy::ConfidenceWeighted, tl!("Add a second engine's reading when the first is unsure")),
@@ -217,12 +225,13 @@ fn options_bar(app: &mut PdfCraftApp, ui: &mut Ui, n: &mut Intents) {
     let (mut from, mut to) = (Some(d.from as f64), Some(d.to as f64));
     let mut verified = page_done;
     let engine_before = d.engine;
+    let mut language_now = d.language.clone();
 
     // Production's bar is one wide row pair; in a narrower centre column (the side panels stay) the same controls
     // are grouped into rows that each fit, so nothing runs out of the screen.
     let wide = ui.available_width() >= 1000.0;
     let mut language = |ui: &mut Ui| {
-        Select::new(tl!("Language"), Bind::bound(&mut d.language), &languages).show(ui);
+        Select::new(tl!("Language"), Bind::bound(&mut language_now), &languages).show(ui);
         Select::new(tl!("Engine"), Bind::bound(&mut d.engine), &engines).show(ui);
     };
     let mut reading = |ui: &mut Ui| {
@@ -334,6 +343,7 @@ fn options_bar(app: &mut PdfCraftApp, ui: &mut Ui, n: &mut Intents) {
     if let Some(to) = to {
         d.to = to.round().max(1.0) as usize;
     }
+    d.choose_language(&language_now);
     if verified != page_done {
         n.toggle_page_verified = true;
     }

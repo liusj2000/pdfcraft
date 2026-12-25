@@ -254,7 +254,7 @@ pub struct OcrVerify {
 }
 
 fn dictionary_path(dir: &std::path::Path, language: &str) -> Result<PathBuf, String> {
-    if language.is_empty() || language.len() > 32 || !language.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+    if language.is_empty() || language.len() > 32 || !language.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'+')) {
         return Err("invalid OCR dictionary language".into());
     }
     Ok(dir.join(format!("ocr-dictionary-{language}.txt")))
@@ -633,9 +633,8 @@ impl OcrVerify {
     }
 
     fn reread_settings(&self, draft: &super::ocr_ui::OcrDraft) -> OcrSettings {
-        let mut settings = draft.settings();
-        settings.language = self.dictionary_language.clone();
-        settings
+        // The language first: it decides which engine can read it.
+        super::ocr_ui::OcrDraft { language: self.dictionary_language.clone(), ..draft.clone() }.settings()
     }
 
     /// Whether this word's text was corrected in the review (the inspector says so, and the
@@ -2260,6 +2259,11 @@ mod tests {
         assert_eq!(settings.language, "ja");
         assert_eq!(settings.dpi, draft.settings().dpi);
         assert!(dictionary_path(std::path::Path::new("prefs"), "../outside").is_err());
+        // A set of languages keeps a dictionary of its own, and is reread by the engine that reads it.
+        assert!(dictionary_path(std::path::Path::new("prefs"), "zh+en").unwrap().ends_with("ocr-dictionary-zh+en.txt"));
+        v.dictionary_language = "zh+en".into();
+        let settings = v.reread_settings(&super::super::ocr_ui::OcrDraft::default());
+        assert_eq!((settings.language.as_str(), settings.engine), ("zh+en", pdfcraft_engine::ocr::EngineChoice::Tesseract));
     }
 
     #[test]

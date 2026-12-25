@@ -931,6 +931,7 @@ impl PdfCraftApp {
         self.apply_text_of_put_down_tool(ctx);
         self.process_pending_edits(ctx);
         self.poll_export();
+        self.ocr_draft.follow_interface(i18n::Lang::from_pref(&self.language).code());
         self.auto_ocr_scanned_page(ctx);
         self.poll_ocr(ctx);
         self.poll_optimize();

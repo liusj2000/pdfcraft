@@ -670,6 +670,23 @@ pub fn engine_unavailable_reason(engine: EngineChoice) -> Option<String> {
     }
 }
 
+/// The packs (`eng`, `chi_sim`, …) of the Tesseract the interface would run, like
+/// [`engine_unavailable_reason`] without waiting: empty while the program is still being asked
+/// and when there is none.
+fn tesseract_packs_now() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let configured = std::env::var_os("PDFCRAFT_TESSERACT").map(|v| v.to_string_lossy().into_owned());
+        match tesseract_engine_now(configured.as_deref()) {
+            Probe::Known(Some(engine)) => engine.languages().into_iter().map(|(pack, _)| pack).collect(),
+            Probe::Known(None) | Probe::Pending => Vec::new(),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
 /// Why Tesseract cannot be chosen yet: its probe is still running in the background.
 #[cfg(not(target_arch = "wasm32"))]
 fn tesseract_checking() -> String {

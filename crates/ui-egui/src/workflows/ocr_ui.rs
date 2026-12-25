@@ -12,7 +12,7 @@ use craft::ui::display::Text;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::Label;
 use pdfcraft_engine::DocId;
-use pdfcraft_engine::ocr::{EngineChoice, LANGUAGES, MergeStrategy, OcrGuard, OcrPage, OcrSettings, OutputMode};
+use pdfcraft_engine::ocr::{EngineChoice, MergeStrategy, OcrGuard, OcrPage, OcrSettings, OutputMode, engines};
 
 use super::job_count::JobCount;
 // PLAN: assumed `crate::notices::{set_progress, end_progress, ProgressKey, ProgressNotice}` from pdf-chrome-w19 (free functions taking the app).
@@ -37,6 +37,8 @@ pub struct OcrDraft {
     pub from: usize,
     pub to: usize,
     pub language: String,
+    /// The user picked `language`. Until then it follows the interface ([`Self::follow_interface`]).
+    pub language_chosen: bool,
     /// "Downsample to" resolution.
     pub dpi: u32,
     /// Also recognize pages that already have text (pictures on them; their text isn't added again).
@@ -70,6 +72,7 @@ impl Default for OcrDraft {
             from: 1,
             to: 1,
             language: "en".into(),
+            language_chosen: false,
             dpi: 300,
             text_pages: false,
             engine: EngineChoice::default(),
@@ -88,12 +91,13 @@ impl Default for OcrDraft {
 }
 
 impl OcrDraft {
-    /// The recognition settings these choices make.
+    /// The recognition settings these choices make. A language only Tesseract reads is read by
+    /// Tesseract, whatever engine was chosen for another language.
     pub fn settings(&self) -> OcrSettings {
         OcrSettings {
             dpi: self.dpi as f32,
             language: self.language.clone(),
-            engine: self.engine,
+            engine: engine_for(&self.language, self.engine),
             strategy: self.strategy,
             auto_rotate: self.auto_rotate,
             deskew: self.deskew,
@@ -107,11 +111,32 @@ impl OcrDraft {
         }
     }
 
+    /// The document language, set by the user.
+    pub(crate) fn choose_language(&mut self, language: &str) {
+        if self.language != language {
+            self.language = language.to_string();
+            self.language_chosen = true;
+        }
+    }
+
+    /// Until the user picks a document language, start with the one that suits the interface: Edit reads
+    /// a scanned page without asking, and Chinese read as English fills it with nonsense.
+    pub(crate) fn follow_interface(&mut self, interface_language: &str) {
+        if !self.language_chosen {
+            let language = engines::default_language(interface_language);
+            if self.language != language {
+                self.language = language.to_string();
+            }
+        }
+    }
+
     /// Restore from the preferences JSON (`ocr` object); unknown or malformed values keep the
     /// defaults, like every other restored setting.
     pub fn apply_pref(&mut self, v: &serde_json::Value) {
-        if let Some(l) = v["language"].as_str().filter(|l| LANGUAGES.iter().any(|x| x.0 == *l)) {
+        if let Some(l) = v["language"].as_str().filter(|l| engines::is_known_language(l)) {
             self.language = l.to_string();
+            // Versions that offered English alone saved it without a choice having been made.
+            self.language_chosen = v["language_chosen"].as_bool().unwrap_or(l != "en");
         }
         if let Some(e) = v["engine"].as_str() {
             self.engine = EngineChoice::parse(e);
@@ -149,6 +174,7 @@ impl OcrDraft {
     pub fn to_pref(&self) -> serde_json::Value {
         serde_json::json!({
             "language": self.language,
+            "language_chosen": self.language_chosen,
             "engine": self.engine.name(),
             "strategy": strategy_id(self.strategy),
             "output_mode": self.output_mode.name(),
@@ -242,6 +268,17 @@ pub(crate) fn keep_asking_while_probing(ctx: &egui::Context) {
 /// Every engine the dialog offers, in its order.
 const ENGINES: [EngineChoice; 3] = [EngineChoice::Auto, EngineChoice::Ocrs, EngineChoice::Tesseract];
 
+/// The engines to choose from for `language`: Tesseract alone for one the built-in engine does
+/// not read, else all.
+pub(crate) fn engines_for(language: &str) -> &'static [EngineChoice] {
+    if engines::built_in_reads(language) { &ENGINES } else { &[EngineChoice::Tesseract] }
+}
+
+/// The engine that reads `language`: the `chosen` one when it can, else Tesseract.
+pub(crate) fn engine_for(language: &str, chosen: EngineChoice) -> EngineChoice {
+    if engines_for(language).contains(&chosen) { chosen } else { EngineChoice::Tesseract }
+}
+
 /// The resolutions "Downsample to" offers.
 const DPI_CHOICES: [u32; 4] = [600, 300, 150, 72];
 
@@ -315,8 +352,8 @@ fn draft_from(d: &mut OcrDraft, fields: &DialogFields, count: usize) {
             _ => {}
         }
     }
-    if let Some(l) = fields.text("language").filter(|l| LANGUAGES.iter().any(|x| x.0 == *l)) {
-        d.language = l.to_string();
+    if let Some(l) = fields.text("language").filter(|l| engines::is_known_language(l)) {
+        d.choose_language(l);
     }
     if let Some(e) = fields.text("engine") {
         d.engine = EngineChoice::parse(e);
@@ -353,10 +390,16 @@ fn draft_from(d: &mut OcrDraft, fields: &DialogFields, count: usize) {
 /// `current` (1-based): the pages, the settings, the skip options and the output folder, with the
 /// engine notice under them and OK off while the chosen engine cannot run.
 fn recognize_dialog(fields: &mut DialogFields, count: usize, current: usize) -> ParamDialog<'_> {
-    let engine = EngineChoice::parse(fields.text("engine").unwrap_or_default());
+    let language = fields.text("language").unwrap_or("en").to_string();
+    let chosen = EngineChoice::parse(fields.text("engine").unwrap_or_default());
+    let engine = engine_for(&language, chosen);
+    if engine != chosen {
+        fields.set("engine", engine.name().to_string());
+    }
     let reason = engine_unavailable_text(engine);
 
-    let languages = LANGUAGES.iter().map(|(code, name)| ((*code).to_string(), tl!(*name).into())).collect();
+    let languages = engines::language_choices_now(&language).into_iter().map(|(code, name)| (code, crate::i18n::t(&name).to_string().into())).collect();
+    let offered = engines_for(&language);
     let engine_names = |choice: EngineChoice| match choice {
         EngineChoice::Auto => tl!("Automatic"),
         EngineChoice::Ocrs => tl!("Built-in"),
@@ -365,10 +408,12 @@ fn recognize_dialog(fields: &mut DialogFields, count: usize, current: usize) -> 
     let mut engine_row = Param::new(
         "engine",
         tl!("Engine"),
-        ParamKind::choice(ENGINES.iter().map(|&c| (c.name().to_string(), engine_names(c).into())).collect(), None),
-    )
-    .option_description(EngineChoice::Auto.name(), tl!("Both engines, combined as the Strategy says"));
-    for choice in ENGINES {
+        ParamKind::choice(offered.iter().map(|&c| (c.name().to_string(), engine_names(c).into())).collect(), None),
+    );
+    if offered.contains(&EngineChoice::Auto) {
+        engine_row = engine_row.option_description(EngineChoice::Auto.name(), tl!("Both engines, combined as the Strategy says"));
+    }
+    for &choice in offered {
         if let Some(why) = engine_unavailable_text(choice) {
             engine_row = engine_row.disabled_option(choice.name(), why);
         }
@@ -576,6 +621,12 @@ impl PdfCraftApp {
         // the engine this run will use, not always the built-in one
         let mut settings = self.ocr_draft.settings();
         if pdfcraft_engine::ocr::engine_unavailable_reason(settings.engine).is_some() {
+            // Tesseract is still being asked whether it runs: the page is judged again with the
+            // answer, not set aside for want of an engine.
+            if settings.engine == EngineChoice::Tesseract && pdfcraft_engine::ocr::engine_probe_running() {
+                keep_asking_while_probing(ctx);
+                return;
+            }
             self.await_ocr_models(&scan);
             return;
         }
@@ -1594,6 +1645,57 @@ mod tests {
 
     /// The remembered output folder survives the preferences round trip; an absent or empty
     /// value keeps the default (ask each time).
+    /// Chinese is read by Tesseract whatever engine was chosen before, and the choice survives a
+    /// restart although no program has been asked about its packs yet.
+    #[test]
+    fn a_language_only_tesseract_reads_picks_tesseract() {
+        for engine in ENGINES {
+            let draft = OcrDraft { language: "zh+en".into(), engine, ..Default::default() };
+            assert_eq!((draft.settings().engine, draft.settings().language.as_str()), (EngineChoice::Tesseract, "zh+en"));
+            let mut back = OcrDraft::default();
+            back.apply_pref(&draft.to_pref());
+            assert_eq!(back.language, "zh+en");
+            let english = OcrDraft { engine, ..Default::default() };
+            assert_eq!(english.settings().engine, engine, "English keeps the chosen engine");
+        }
+        let mut kept = OcrDraft::default();
+        kept.apply_pref(&serde_json::json!({ "language": "en+../x" }));
+        assert_eq!(kept.language, "en", "an unknown language keeps the default");
+    }
+
+    /// The language follows the interface only until the user picks one, English included.
+    #[test]
+    fn a_chosen_language_stays_and_the_first_one_follows_the_interface() {
+        let mut draft = OcrDraft { language: "zh+en".into(), ..Default::default() };
+        draft.follow_interface("en");
+        assert_eq!(draft.language, "en", "not chosen: follows");
+        draft.choose_language("zh+en");
+        draft.follow_interface("en");
+        assert_eq!(draft.language, "zh+en", "chosen: stays");
+        draft.choose_language("en");
+        let mut back = OcrDraft::default();
+        back.apply_pref(&draft.to_pref());
+        assert!(back.language_chosen && back.language == "en", "English chosen is remembered as chosen");
+        let mut old = OcrDraft::default();
+        old.apply_pref(&serde_json::json!({ "language": "en" }));
+        assert!(!old.language_chosen, "an older version saved English without asking");
+    }
+
+    /// Choosing Chinese in the dialog moves its Engine row to Tesseract, and what OK hands over is
+    /// the pair that reads it.
+    #[test]
+    fn the_dialog_moves_to_tesseract_with_the_language() {
+        let mut fields = fields_from(&OcrDraft { engine: EngineChoice::Ocrs, ..Default::default() }, 3);
+        drop(recognize_dialog(&mut fields, 3, 1));
+        assert_eq!(fields.text("engine"), Some(EngineChoice::Ocrs.name()), "English stays with the built-in engine");
+        fields.set("language", "zh+en".to_string());
+        drop(recognize_dialog(&mut fields, 3, 1));
+        assert_eq!(fields.text("engine"), Some(EngineChoice::Tesseract.name()));
+        let mut draft = OcrDraft::default();
+        draft_from(&mut draft, &fields, 3);
+        assert_eq!((draft.language.as_str(), draft.engine), ("zh+en", EngineChoice::Tesseract));
+    }
+
     #[test]
     fn the_output_folder_is_persisted_with_the_draft() {
         let mut d = OcrDraft::default();
