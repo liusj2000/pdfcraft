@@ -3,8 +3,8 @@
 //!
 //! Outlook attachments, Explorer double-clicks and Open With all start `pdfcraft.exe "<file>"`, and
 //! a file manager or `xdg-open` starts `pdfcraft <file>` the same way, so until now every file got
-//! its own process and window. The first PdfCraft listens on a Unix domain socket. On Windows (10
-//! 1803 and later) it is in `%LOCALAPPDATA%\PdfCraft` (a portable copy's too, as
+//! its own process and window. The first PdfCraft listens on a Unix domain socket. On Windows
+//! it is in `%LOCALAPPDATA%\PdfCraft` (a portable copy's too, as
 //! `portable-instance-…` and never in its own folder, #889) and is named after the Windows
 //! session (`instance-s1.sock` for session 1), so two sign-ins of the same
 //! user never open files in each other's windows. On Linux and the BSDs it is in
@@ -25,16 +25,19 @@
 //!
 //! On Windows the socket comes from `uds_windows`, already in the lockfile through zbus: `std` has
 //! no Unix sockets on Windows, and calling Winsock directly would need `unsafe`, which the
-//! workspace forbids.
+//! workspace forbids. Older Windows has no such sockets at all: there a TCP port that only this
+//! computer can reach takes its place, with a key in the same folder (`windows_socket`).
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 use std::time::Duration;
 
 #[cfg(all(unix, not(target_os = "macos")))]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
-use uds_windows::{UnixListener, UnixStream};
+pub(crate) mod windows_socket;
+#[cfg(windows)]
+use windows_socket::{Listener, Stream};
 
 use craft::host::Wake;
 use craft::platform::open::{FileIntake, IntakeSender};
@@ -218,8 +221,10 @@ fn display_socket_name(display: Option<&str>) -> String {
 /// Desktop sign-in and session 0 (services) each have their own. `None` if Windows won't say.
 #[cfg(windows)]
 fn session_id() -> Option<u32> {
-    use winsafe::{HACCESSTOKEN, TokenInfo, co::TOKEN_INFORMATION_CLASS};
-    match HACCESSTOKEN::GetCurrentProcessToken().GetTokenInformation(TOKEN_INFORMATION_CLASS::SessionId) {
+    use winsafe::{HPROCESS, TokenInfo, co};
+    // Not `GetCurrentProcessToken`, whose constant handle Windows 7 doesn't know.
+    let token = HPROCESS::GetCurrentProcess().OpenProcessToken(co::TOKEN::QUERY).ok()?;
+    match token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::SessionId) {
         Ok(TokenInfo::SessionId(id)) => Some(*id),
         _ => None,
     }
@@ -276,7 +281,7 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
     // Two launches can start together: the one that loses the race to bind hands over to the
     // one that won. A third round is for a socket that vanishes in between.
     for _ in 0..3 {
-        match UnixStream::connect(path) {
+        match Stream::connect(path) {
             Ok(stream) => {
                 if !may_hand_off {
                     return Claim::Alone;
@@ -311,11 +316,11 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match UnixListener::bind(path) {
+        match Listener::bind(path) {
             Ok(listener) => return serve(listener),
             // Another launch bound it first: hand over to that one on the next round.
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
-            // Older Windows, a path too long for a socket address, a file system without socket
+            // A path too long for a socket address, a file system without socket
             // support (some network or removable drives): this launch works as before.
             Err(e) => {
                 log::info!("single instance off: can't listen at {} ({e})", path.display());
@@ -328,7 +333,7 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
 
 /// Send `files` over `stream` and wait for the running app's `ok`.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Result<()> {
+fn hand_off(stream: &Stream, files: &[String], combine: bool) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -350,7 +355,7 @@ fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Re
 
 /// Accept launches on a background thread for as long as the process runs.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn serve(listener: UnixListener) -> Claim {
+fn serve(listener: Listener) -> Claim {
     let (server, sender) = Server::new();
     let started = std::thread::Builder::new().name("single-instance".into()).spawn(move || {
         for stream in listener.incoming() {
@@ -373,7 +378,7 @@ fn serve(listener: UnixListener) -> Claim {
 
 /// Read one launch's request, queue its files and confirm.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn receive(stream: &UnixStream, sender: &IntakeSender) -> std::io::Result<()> {
+fn receive(stream: &Stream, sender: &IntakeSender) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -548,7 +553,7 @@ mod tests {
     fn a_socket_left_by_a_crashed_instance_is_replaced() {
         let path = socket("stale");
         // Bind and drop: the file stays, nobody listens.
-        drop(UnixListener::bind({
+        drop(Listener::bind({
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             &path
         }));

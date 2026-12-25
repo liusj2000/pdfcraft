@@ -213,9 +213,9 @@ mod tests {
         let expected_root = std::fs::canonicalize(&profile).unwrap();
 
         let sock_path = single_instance.join("instance-s1.sock");
-        let listener = uds_windows::UnixListener::bind(&sock_path).unwrap();
+        let listener = crate::single_instance::windows_socket::Listener::bind(&sock_path).unwrap();
 
-        // Live AF_UNIX listener socket already present inside <profile>\single-instance\.
+        // Live listener socket already present inside <profile>\single-instance\.
         let live_launch = prepare_without_installing(launch_arguments(&profile, &args(&["doc.pdf"]))).unwrap();
         assert_eq!(live_launch.profile, Profile::NightlyV1(expected_root.clone()));
         assert_eq!(live_launch.passthrough_args, args(&["doc.pdf"]));
